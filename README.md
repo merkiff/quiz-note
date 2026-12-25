@@ -42,7 +42,7 @@ Rust와 Trunk가 설치되어 있어야 합니다.
 
 ```bash
 # 1. Rust 설치 (이미 설치된 경우 생략)
-curl --proto '=https' --tlsv1.2 -sSf [https://sh.rustup.rs](https://sh.rustup.rs) | sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # 2. WebAssembly 타겟 추가
 rustup target add wasm32-unknown-unknown

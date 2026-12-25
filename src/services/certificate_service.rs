@@ -7,7 +7,7 @@ impl CertificateService {
     pub async fn get_all() -> Result<Vec<Certificate>, String> {
         let client = SupabaseClient::new();
         let mut certs = client.get_all_certificates().await?;
-        certs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        certs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(certs)
     }
 
@@ -21,6 +21,11 @@ impl CertificateService {
         let certificate = Certificate::new(name, description);
         client.create_certificate(&certificate).await?;
         Ok(certificate)
+    }
+
+    pub async fn update(id: &str, name: String, description: String) -> Result<(), String> {
+        let client = SupabaseClient::new();
+        client.update_certificate(id, &name, &description).await
     }
 
     pub async fn delete(id: &str) -> Result<(), String> {

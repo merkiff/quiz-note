@@ -9,7 +9,6 @@ mod services;
 use routes::{switch, Route};
 use services::AuthService;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::window;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
@@ -116,6 +115,20 @@ fn app() -> Html {
                                                 {"로그아웃"}
                                             </button>
                                         </div>
+                                    </div>
+                                    <div class="flex sm:hidden space-x-6 pb-3 border-t border-gray-100 pt-2">
+                                        <Link<Route> to={Route::Certificates}
+                                            classes="text-gray-600 hover:text-gray-900 text-sm font-medium">
+                                            {"자격증 관리"}
+                                        </Link<Route>>
+                                        <Link<Route> to={Route::NewQuestion}
+                                            classes="text-gray-600 hover:text-gray-900 text-sm font-medium">
+                                            {"문제 작성"}
+                                        </Link<Route>>
+                                        <Link<Route> to={Route::Data}
+                                            classes="text-gray-600 hover:text-gray-900 text-sm font-medium">
+                                            {"데이터 관리"}
+                                        </Link<Route>>
                                     </div>
                                 </div>
                             </nav>

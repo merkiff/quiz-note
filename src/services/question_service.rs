@@ -7,7 +7,7 @@ impl QuestionService {
     pub async fn get_by_certificate(certificate_id: &str) -> Result<Vec<Question>, String> {
         let client = SupabaseClient::new();
         let mut quests = client.get_questions_by_certificate(certificate_id).await?;
-        quests.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        quests.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(quests)
     }
 
@@ -30,9 +30,14 @@ impl QuestionService {
         Ok(question)
     }
 
-    pub async fn update_stats(question: &Question) -> Result<(), String> {
+    pub async fn increment_stats(id: &str, is_correct: bool) -> Result<(), String> {
         let client = SupabaseClient::new();
-        client.update_question_stats(question).await
+        client.increment_question_stats(id, is_correct).await
+    }
+
+    pub async fn set_bookmarked(id: &str, is_bookmarked: bool) -> Result<(), String> {
+        let client = SupabaseClient::new();
+        client.set_question_bookmarked(id, is_bookmarked).await
     }
 
     pub async fn delete(id: &str) -> Result<(), String> {

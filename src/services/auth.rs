@@ -1,10 +1,22 @@
 use crate::config::SUPABASE_CONFIG;
 use base64::{engine::general_purpose, Engine as _};
+use futures::channel::oneshot;
 use gloo::storage::{LocalStorage, Storage};
 use gloo_net::http::Request;
 use js_sys;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use web_sys::window;
+
+const TOKEN_REFRESH_SKEW_SECS: i64 = 60;
+
+type RefreshWaiter = oneshot::Sender<Result<(), String>>;
+
+thread_local! {
+    static REFRESH_WAITERS: RefCell<Option<Vec<RefreshWaiter>>> =
+        const { RefCell::new(None) };
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -27,15 +39,13 @@ impl AuthService {
     pub async fn sign_in_with_email(email: &str) -> Result<(), String> {
         let url = format!("{}/auth/v1/otp", SUPABASE_CONFIG.url);
 
-        // 현재 페이지 URL을 기반으로 리디렉션 URL을 동적으로 생성
-        let location = window().unwrap().location();
-        let redirect_url = format!(
-            "{}//{}",
-            location.protocol().unwrap(),
-            location.host().unwrap()
-        );
-
-        web_sys::console::log_1(&format!("Email redirect URL: {}", redirect_url).into());
+        let location = window()
+            .ok_or_else(|| "브라우저 환경을 찾을 수 없습니다.".to_string())?
+            .location();
+        let protocol = location.protocol().map_err(|_| "프로토콜 조회 실패")?;
+        let host = location.host().map_err(|_| "호스트 조회 실패")?;
+        let pathname = location.pathname().unwrap_or_else(|_| "/".to_string());
+        let redirect_url = format!("{}//{}{}", protocol, host, pathname);
 
         let body = serde_json::json!({
             "email": email,
@@ -56,12 +66,14 @@ impl AuthService {
         if response.ok() {
             Ok(())
         } else {
-            let error = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "로그인 요청 실패".to_string());
-            web_sys::console::error_1(&format!("Supabase error: {}", error).into());
-            Err(error)
+            let status = response.status();
+            let err_text = response.text().await.unwrap_or_default();
+            log::error!("Supabase OTP error ({}): {}", status, err_text);
+            if status == 429 {
+                Err("요청이 너무 많습니다. 잠시 후 다시 시도해주세요.".to_string())
+            } else {
+                Err("로그인 링크 전송에 실패했습니다. 이메일 주소를 확인해주세요.".to_string())
+            }
         }
     }
 
@@ -76,8 +88,9 @@ impl AuthService {
         }
 
         LocalStorage::delete(Self::SESSION_KEY);
-        // 페이지를 새로고침하여 로그인 페이지로 리디렉션
-        window().unwrap().location().reload().unwrap();
+        if let Some(win) = window() {
+            let _ = win.location().reload();
+        }
         Ok(())
     }
 
@@ -98,22 +111,25 @@ impl AuthService {
     }
 
     pub async fn handle_auth_callback() -> Result<bool, String> {
-        let location = window().unwrap().location();
+        let Some(win) = window() else {
+            return Ok(false);
+        };
+        let location = win.location();
         let hash = location.hash().unwrap_or_default();
 
-        if !hash.contains("access_token") {
+        if !hash.contains("access_token=") {
             return Ok(false);
         }
 
-        let params: std::collections::HashMap<String, String> = hash
+        let params: HashMap<String, String> = hash
             .trim_start_matches('#')
             .split('&')
             .filter_map(|pair| {
-                let mut parts = pair.split('=');
-                Some((
-                    parts.next()?.to_string(),
-                    parts.next()?.replace("%23", "#").to_string(), // Handle encoded '#'
-                ))
+                let (key, val) = pair.split_once('=')?;
+                let decoded_val = js_sys::decode_uri_component(val)
+                    .map(String::from)
+                    .unwrap_or_else(|_| val.to_string());
+                Some((key.to_string(), decoded_val))
             })
             .collect();
 
@@ -128,8 +144,8 @@ impl AuthService {
             };
             Self::save_session(session);
 
-            // URL에서 토큰 정보 제거
-            location.set_hash("").unwrap();
+            // URL 해시에서 토큰 즉시 제거
+            let _ = location.set_hash("");
             return Ok(true);
         }
 
@@ -146,13 +162,44 @@ impl AuthService {
             .map_err(|e| e.to_string())?;
 
         if !response.ok() {
-            return Err("Failed to get user info".to_string());
+            return Err("사용자 정보를 불러오지 못했습니다.".to_string());
         }
 
         response.json::<User>().await.map_err(|e| e.to_string())
     }
 
+    /// Single-flight token refresh so concurrent requests do not race on
+    /// Supabase's single-use refresh token rotation.
     pub async fn refresh_token() -> Result<(), String> {
+        let maybe_rx = REFRESH_WAITERS.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if let Some(waiters) = guard.as_mut() {
+                let (tx, rx) = oneshot::channel();
+                waiters.push(tx);
+                Some(rx)
+            } else {
+                *guard = Some(Vec::new());
+                None
+            }
+        });
+
+        if let Some(rx) = maybe_rx {
+            return rx
+                .await
+                .unwrap_or_else(|_| Err("토큰 갱신 대기 중 오류가 발생했습니다.".to_string()));
+        }
+
+        let result = Self::perform_token_refresh().await;
+
+        let waiters = REFRESH_WAITERS.with(|cell| cell.borrow_mut().take().unwrap_or_default());
+        for waiter in waiters {
+            let _ = waiter.send(result.clone());
+        }
+
+        result
+    }
+
+    async fn perform_token_refresh() -> Result<(), String> {
         let session = Self::get_session().ok_or("No session found")?;
         let url = format!(
             "{}/auth/v1/token?grant_type=refresh_token",
@@ -182,11 +229,15 @@ impl AuthService {
                 Self::save_session(updated_session);
                 Ok(())
             } else {
-                Err("Failed to parse token refresh response".to_string())
+                Err("토큰 갱신 응답을 파싱할 수 없습니다.".to_string())
             }
         } else {
-            LocalStorage::delete(Self::SESSION_KEY);
-            Err("Session expired. Please log in again.".to_string())
+            let status = response.status();
+            // Clear stored session only on auth rejection, not transient 5xx failures.
+            if status == 400 || status == 401 || status == 403 {
+                LocalStorage::delete(Self::SESSION_KEY);
+            }
+            Err("세션이 만료되었습니다. 다시 로그인해주세요.".to_string())
         }
     }
 
@@ -213,7 +264,7 @@ impl AuthService {
 
         claims["exp"]
             .as_i64()
-            .map(|exp| (js_sys::Date::now() / 1000.0) as i64 > exp)
+            .map(|exp| (js_sys::Date::now() / 1000.0) as i64 >= exp - TOKEN_REFRESH_SKEW_SECS)
             .unwrap_or(true)
     }
 }

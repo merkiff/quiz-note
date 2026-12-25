@@ -20,6 +20,11 @@ pub struct Question {
     #[serde(rename = "question_options", default)]
     pub options: Vec<QuestionOption>,
 
+    #[serde(default)]
+    pub is_bookmarked: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+
     // 통계 정보는 내보내기 파일에 포함하지 않아도 되므로 skip_serializing을 유지합니다.
     #[serde(skip_serializing, default)]
     pub created_at: DateTime<Utc>,
@@ -68,6 +73,8 @@ impl Question {
             content,
             options: Vec::new(),
             explanation: String::new(),
+            is_bookmarked: false,
+            tags: Vec::new(),
             created_at: Utc::now(),
             last_attempt: None,
             attempt_count: 0,

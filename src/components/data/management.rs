@@ -1,6 +1,6 @@
 use crate::services::DataService;
 use gloo_file::{futures::read_as_text, Blob, File, ObjectUrl};
-use wasm_bindgen::JsCast; // JsCast 트레이트를 가져옵니다.
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlElement, HtmlInputElement};
 use yew::prelude::*;
@@ -9,15 +9,19 @@ use yew::prelude::*;
 pub fn data_management() -> Html {
     let message = use_state(|| None::<String>);
     let is_loading = use_state(|| false);
+    let progress = use_state(|| None::<(usize, usize)>);
     let file_input_ref = use_node_ref();
 
     let on_export = {
         let message = message.clone();
         let is_loading = is_loading.clone();
+        let progress = progress.clone();
         Callback::from(move |_| {
             let message = message.clone();
             let is_loading = is_loading.clone();
+            let progress = progress.clone();
             is_loading.set(true);
+            progress.set(None);
             message.set(Some("데이터를 내보내는 중...".to_string()));
 
             spawn_local(async move {
@@ -29,22 +33,26 @@ pub fn data_management() -> Html {
                         );
                         let url = ObjectUrl::from(blob);
 
-                        let a: HtmlElement = web_sys::window()
-                            .unwrap()
-                            .document()
-                            .unwrap()
-                            .create_element("a")
-                            .unwrap()
-                            .dyn_into()
-                            .unwrap();
-                        
-                        let now = chrono::Local::now();
-                        let filename = format!("quiznote_backup_{}.json", now.format("%Y%m%d_%H%M%S"));
+                        let maybe_anchor = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.create_element("a").ok())
+                            .and_then(|el| el.dyn_into::<HtmlElement>().ok());
 
-                        a.set_attribute("href", &url).unwrap();
-                        a.set_attribute("download", &filename).unwrap();
-                        a.click();
-                        message.set(Some(format!("'{}' 파일로 내보내기 성공!", filename)));
+                        if let Some(a) = maybe_anchor {
+                            let now = chrono::Local::now();
+                            let filename =
+                                format!("quiznote_backup_{}.json", now.format("%Y%m%d_%H%M%S"));
+
+                            let _ = a.set_attribute("href", &url);
+                            let _ = a.set_attribute("download", &filename);
+                            a.click();
+                            gloo::timers::callback::Timeout::new(1000, move || drop(url)).forget();
+                            message.set(Some(format!("'{}' 파일로 내보내기 성공!", filename)));
+                        } else {
+                            message.set(Some(
+                                "내보내기 실패: 다운로드 링크를 생성할 수 없습니다.".to_string(),
+                            ));
+                        }
                     }
                     Err(e) => message.set(Some(format!("내보내기 실패: {}", e))),
                 }
@@ -56,6 +64,7 @@ pub fn data_management() -> Html {
     let on_import_change = {
         let message = message.clone();
         let is_loading = is_loading.clone();
+        let progress = progress.clone();
         Callback::from(move |e: Event| {
             let input: HtmlInputElement = e.target_unchecked_into();
             if let Some(files) = input.files() {
@@ -63,25 +72,39 @@ pub fn data_management() -> Html {
                     let file = File::from(file);
                     let message = message.clone();
                     let is_loading = is_loading.clone();
+                    let progress = progress.clone();
                     is_loading.set(true);
+                    progress.set(None);
                     message.set(Some("파일을 읽고 데이터를 가져오는 중...".to_string()));
 
                     spawn_local(async move {
-                        let content = read_as_text(&file).await.unwrap_or_default();
-                        match DataService::import_data(&content).await {
-                            Ok(msg) => {
-                                message.set(Some(msg));
-                                // 3초 후 페이지 새로고침
-                                gloo::timers::callback::Timeout::new(3000, || {
-                                    web_sys::window().unwrap().location().reload().unwrap();
-                                }).forget();
+                        match read_as_text(&file).await {
+                            Ok(content) => {
+                                let progress_cb = progress.clone();
+                                let msg_cb = message.clone();
+                                match DataService::import_data_with_progress(
+                                    &content,
+                                    move |done, total| {
+                                        progress_cb.set(Some((done, total)));
+                                        msg_cb.set(Some(format!(
+                                            "문제 가져오는 중... ({}/{})",
+                                            done, total
+                                        )));
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(msg) => message.set(Some(msg)),
+                                    Err(e) => message.set(Some(format!("가져오기 실패: {}", e))),
+                                }
                             }
-                            Err(e) => message.set(Some(format!("가져오기 실패: {}", e))),
+                            Err(e) => message.set(Some(format!("파일 읽기 실패: {}", e))),
                         }
                         is_loading.set(false);
                     });
                 }
             }
+            input.set_value("");
         })
     };
 
@@ -94,6 +117,9 @@ pub fn data_management() -> Html {
         })
     };
 
+    let progress_pct = progress
+        .and_then(|(done, total)| (done * 100).checked_div(total))
+        .unwrap_or(0);
 
     html! {
         <div class="px-4 py-5 sm:p-6">
@@ -103,7 +129,7 @@ pub fn data_management() -> Html {
                 <div>
                     <h3 class="text-lg font-medium text-gray-900">{"데이터 내보내기"}</h3>
                     <p class="mt-1 text-sm text-gray-600">
-                        {"모든 자격증과 문제 데이터를 JSON 파일로 백업합니다."}
+                        {"모든 자격증과 문제(태그·북마크 포함)를 JSON 파일로 백업합니다."}
                     </p>
                     <button
                         onclick={on_export}
@@ -131,22 +157,31 @@ pub fn data_management() -> Html {
                     </button>
                 </div>
 
-                 {if let Some(msg) = &*message {
-                    html! {
-                        <div class="mt-4 p-4 bg-gray-50 rounded-lg text-center">
+                if let Some(msg) = &*message {
+                    <div class="mt-4 p-4 bg-gray-50 rounded-lg space-y-2">
+                        <div class="flex items-center justify-center">
                             if *is_loading {
-                                <div class="flex items-center justify-center">
-                                    <div class="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-600 mr-3"></div>
-                                    <span>{msg}</span>
-                                </div>
-                            } else {
-                                <p class="text-gray-700">{msg}</p>
+                                <div class="animate-spin rounded-full h-4 w-4 border-b-2 border-blue-600 mr-2"></div>
                             }
+                            <p class="text-sm text-gray-700">{msg}</p>
                         </div>
-                    }
-                } else {
-                    html! {}
-                }}
+                        if let Some((done, total)) = *progress {
+                            if total > 0 {
+                                <div>
+                                    <div class="w-full bg-gray-200 rounded-full h-2">
+                                        <div
+                                            class="bg-blue-600 h-2 rounded-full transition-all"
+                                            style={format!("width: {}%", progress_pct)}
+                                        />
+                                    </div>
+                                    <p class="text-xs text-gray-500 text-right mt-1">
+                                        {format!("{}% ({}/{})", progress_pct, done, total)}
+                                    </p>
+                                </div>
+                            }
+                        }
+                    </div>
+                }
             </div>
         </div>
     }

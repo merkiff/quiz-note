@@ -16,6 +16,8 @@ pub enum Route {
     CertificateDetail { id: String },
     #[at("/questions/new")]
     NewQuestion,
+    #[at("/certificates/:certificate_id/questions/new")]
+    NewQuestionForCertificate { certificate_id: String },
     #[at("/questions/:id/edit")]
     EditQuestion { id: String },
     #[at("/quiz/:certificate_id")]
@@ -46,6 +48,9 @@ pub fn switch(routes: Route) -> Html {
             render_protected_route(html! { <CertificateDetail {id} /> })
         }
         Route::NewQuestion => render_protected_route(html! { <QuestionForm /> }),
+        Route::NewQuestionForCertificate { certificate_id } => {
+            render_protected_route(html! { <QuestionForm certificate_id={Some(certificate_id)} /> })
+        }
         Route::EditQuestion { id } => {
             render_protected_route(html! { <QuestionForm id={Some(id)} /> })
         }
